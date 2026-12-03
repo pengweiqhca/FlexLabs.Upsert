@@ -438,6 +438,8 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                 using var dbCommand = connection.CreateCommand();
                 dbCommand.CommandText = sqlCommand;
                 dbCommand.Transaction = dbContext.Database.CurrentTransaction?.GetDbTransaction();
+                if (dbContext.Database.GetCommandTimeout() is { } commandTimeout)
+                    dbCommand.CommandTimeout = commandTimeout;
                 foreach (var arg in arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)))
                     dbCommand.Parameters.Add(arg);
                 using var reader = dbCommand.ExecuteReader();
@@ -486,6 +488,8 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                 using var dbCommand = connection.CreateCommand();
                 dbCommand.CommandText = sqlCommand;
                 dbCommand.Transaction = dbContext.Database.CurrentTransaction?.GetDbTransaction();
+                if (dbContext.Database.GetCommandTimeout() is { } commandTimeout)
+                    dbCommand.CommandTimeout = commandTimeout;
                 foreach (var arg in arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)))
                     dbCommand.Parameters.Add(arg);
                 var reader = await dbCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -750,6 +754,8 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
     /// corresponding <see cref="IProperty"/>. This ensures that value converters, custom store type
     /// mappings, and provider-specific type handling are applied correctly — the same pipeline EF Core
     /// uses when materialising entities from <c>FromSqlRaw</c> / <c>Join</c> result selectors.
+    /// The value is read as the model type of the property, and the conversions of the return expression
+    /// (<c>(long)inserted.Total</c>, <c>checked((byte)inserted.Total)</c>, <c>(int?)deleted.Visits</c>) are applied to it as written.
     /// </para>
     /// </summary>
     protected static Func<DbDataReader, TOutput> CreateReaderMapper<TEntity, TOutput>(
@@ -774,61 +780,73 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
         var readValueMethod = typeof(RelationalUpsertCommandRunner)
             .GetMethod(nameof(ReadValue), BindingFlags.NonPublic | BindingFlags.Static)!;
 
-        // Build a ReadColumn call for ordinal i targeting CLR type targetType
-        Expression BuildReadColumn(int i, Type targetType)
+        // Reads column i through the EF Core type mapping as the model type of the property,
+        // then applies the conversions of the original column expression.
+        Expression BuildMappedColumn(int i, Expression columnExpression, RelationalTypeMapping mapping)
         {
-            if (typeMappings?[i] is { } mapping)
-            {
-                var converter = mapping.Converter;
-                // The provider type is what the DB actually returns.
-                // If there's a converter, its ProviderClrType is the store type;
-                // otherwise the mapping's ClrType is used directly.
-                var providerClrType = converter?.ProviderClrType ?? mapping.ClrType;
+            var (conversions, _) = SplitConversions(columnExpression);
+            var converter = mapping.Converter;
+            var modelType = columnProperties![i].ClrType;
+            var modelUnderlyingType = Nullable.GetUnderlyingType(modelType) ?? modelType;
 
-                // reader.IsDBNull(ordinal)
+            // The provider type is what the DB actually returns.
+            var providerClrType = converter?.ProviderClrType ?? mapping.ClrType;
+            providerClrType = Nullable.GetUnderlyingType(providerClrType) ?? providerClrType;
+
+            // reader.GetFieldValue<providerClrType>(ordinal)
+            var getFieldValueMethod = typeof(DbDataReader)
+                .GetMethod(nameof(DbDataReader.GetFieldValue))!
+                .MakeGenericMethod(providerClrType);
+            Expression readExpr = Expression.Call(readerParam, getFieldValueMethod, Expression.Constant(i));
+
+            if (converter != null)
+            {
+                // The converter returns the boxed model type, which is unboxed as is. A conversion of the
+                // return expression (e.g. int to long) is applied afterwards, because unboxing int as long fails.
+                readExpr = Expression.Convert(
+                    Expression.Invoke(Expression.Constant(converter.ConvertFromProvider), Expression.Convert(readExpr, typeof(object))),
+                    modelUnderlyingType);
+            }
+            else if (readExpr.Type != modelUnderlyingType)
+            {
+                readExpr = Expression.Convert(readExpr, modelUnderlyingType);
+            }
+
+            // With conversions the column must be able to be NULL, e.g. the deleted values of an inserted row.
+            // The conversions of the expression decide what happens with NULL, as they do in C#.
+            var columnType = conversions.Count > 0 && modelUnderlyingType.IsValueType
+                                 ? typeof(Nullable<>).MakeGenericType(modelUnderlyingType)
+                                 : modelType;
+
+            if (!columnType.IsValueType || Nullable.GetUnderlyingType(columnType) != null)
+            {
+                // reader.IsDBNull(ordinal) ? default : (columnType)value
                 var isDbNullCall = Expression.Call(readerParam,
                     typeof(DbDataReader).GetMethod(nameof(DbDataReader.IsDBNull))!,
                     Expression.Constant(i));
 
-                // reader.GetFieldValue<providerClrType>(ordinal)
-                var getFieldValueMethod = typeof(DbDataReader)
-                    .GetMethod(nameof(DbDataReader.GetFieldValue))!
-                    .MakeGenericMethod(providerClrType);
-                Expression readExpr = Expression.Call(readerParam, getFieldValueMethod, Expression.Constant(i));
-
-                // Apply value converter if present
-                if (converter != null)
-                {
-                    var convertFromProvider = converter.ConvertFromProvider;
-                    var convertExpr = Expression.Invoke(
-                        Expression.Constant(convertFromProvider),
-                        Expression.Convert(readExpr, typeof(object)));
-                    readExpr = Expression.Convert(convertExpr, Nullable.GetUnderlyingType(targetType) ?? targetType);
-                }
-                else
-                {
-                    readExpr = Expression.Convert(readExpr, Nullable.GetUnderlyingType(targetType) ?? targetType);
-                }
-
-                // For nullable types, wrap with null check
-                if (Nullable.GetUnderlyingType(targetType) != null || !targetType.IsValueType)
-                {
-                    return Expression.Condition(
-                        isDbNullCall,
-                        Expression.Default(targetType),
-                        targetType.IsValueType && Nullable.GetUnderlyingType(targetType) != null
-                            ? Expression.Convert(readExpr, targetType)
-                            : readExpr);
-                }
-
-                return readExpr;
+                readExpr = Expression.Condition(isDbNullCall, Expression.Default(columnType), Expression.Convert(readExpr, columnType));
             }
 
-            // Fallback: use the generic ReadValue helper
+            // Apply the conversions from the inside out: (long)(int?)x, checked((byte)(int)x), ...
+            for (var c = conversions.Count - 1; c >= 0; c--)
+                readExpr = Expression.MakeUnary(conversions[c].NodeType, readExpr, conversions[c].Type, conversions[c].Method);
+
+            return readExpr;
+        }
+
+        // Fallback: use the generic ReadValue helper
+        Expression BuildReadColumn(int i, Type targetType)
+        {
             var readCall = Expression.Call(readValueMethod, readerParam,
                 Expression.Constant(i), Expression.Constant(targetType));
             return Expression.Convert(readCall, targetType);
         }
+
+        Expression BuildColumn(int i, Expression columnExpression, Type targetType)
+            => typeMappings?[i] is { } mapping
+                ? BuildMappedColumn(i, columnExpression, mapping)
+                : BuildReadColumn(i, targetType);
 
         switch (expression.Body)
         {
@@ -840,23 +858,24 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                 var ordinal = 0;
 
                 var ctorArgs = ctorParams
-                    .Select(p => BuildReadColumn(ordinal++, p.ParameterType))
+                    .Select((p, i) => BuildColumn(ordinal++, memberInit.NewExpression.Arguments[i], p.ParameterType))
                     .ToArray();
 
                 var bindings = memberInit.Bindings.Cast<MemberAssignment>()
-                    .Select(b =>
-                    {
-                        return Expression.Bind(b.Member, BuildReadColumn(ordinal++, GetMemberType(b.Member)));
-                    })
+                    .Select(b => Expression.Bind(b.Member, BuildColumn(ordinal++, b.Expression, GetMemberType(b.Member))))
                     .ToArray();
 
+                // The constructed type is the one of the expression, which can differ from TOutput (e.g. TOutput is object).
                 var newExprNode = ctorArgs.Length > 0
                     ? Expression.New(memberInit.NewExpression.Constructor!, ctorArgs)
-                    : Expression.New(typeof(TOutput));
+                    : memberInit.NewExpression;
 
                 var body = bindings.Length > 0
                     ? (Expression)Expression.MemberInit(newExprNode, bindings)
                     : newExprNode;
+
+                if (body.Type != typeof(TOutput))
+                    body = Expression.Convert(body, typeof(TOutput));
 
                 return Expression.Lambda<Func<DbDataReader, TOutput>>(body, readerParam).Compile();
             }
@@ -865,22 +884,39 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             {
                 // Build: new TOutput(ReadColumn(0, T0), ReadColumn(1, T1), ...)
                 var args = newExpr.Constructor.GetParameters()
-                    .Select((p, i) => BuildReadColumn(i, p.ParameterType))
+                    .Select((p, i) => BuildColumn(i, newExpr.Arguments[i], p.ParameterType))
                     .ToArray();
 
-                var body = Expression.New(newExpr.Constructor, args);
+                Expression body = Expression.New(newExpr.Constructor, args);
+
+                if (body.Type != typeof(TOutput))
+                    body = Expression.Convert(body, typeof(TOutput));
+
                 return Expression.Lambda<Func<DbDataReader, TOutput>>(body, readerParam).Compile();
             }
 
             default:
             {
                 // Scalar projection: single column at ordinal 0, cast to TOutput
-                var scalarBody = BuildReadColumn(0, typeof(TOutput));
+                var scalarBody = BuildColumn(0, expression.Body, typeof(TOutput));
                 return Expression.Lambda<Func<DbDataReader, TOutput>>(scalarBody, readerParam).Compile();
             }
         }
     }
 
+    // The conversions around a column expression, from the outermost to the innermost, and the expression below them.
+    private static (List<UnaryExpression> Conversions, Expression Inner) SplitConversions(Expression expression)
+    {
+        var conversions = new List<UnaryExpression>();
+
+        while (expression is UnaryExpression { NodeType: ExpressionType.Convert or ExpressionType.ConvertChecked } conversion)
+        {
+            conversions.Add(conversion);
+            expression = conversion.Operand;
+        }
+
+        return (conversions, expression);
+    }
     private static object? ReadValue(DbDataReader reader, int ordinal, Type targetType)
     {
         if (reader.IsDBNull(ordinal))

@@ -5,7 +5,9 @@ using FlexLabs.EntityFrameworkCore.Upsert.Internal.Expressions;
 using FlexLabs.EntityFrameworkCore.Upsert.Runners;
 using FlexLabs.EntityFrameworkCore.Upsert.Tests.Runners.Models;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace FlexLabs.EntityFrameworkCore.Upsert.Tests.Runners;
 
@@ -47,8 +49,44 @@ public class ReturnWithProjectionTests
     private sealed class ReaderMapperRunner : SqlServerUpsertCommandRunner
     {
         public static Func<DbDataReader, TOutput> CreateMapper<TOutput>(
-            Expression<Func<TestEntity?, TestEntity?, TOutput>> expression)
-            => CreateReaderMapper<TestEntity, TOutput>(expression);
+            Expression<Func<TestEntity?, TestEntity?, TOutput>> expression,
+            IProperty[]? columnProperties = null,
+            IRelationalTypeMappingSource? typeMappingSource = null)
+            => CreateReaderMapper<TestEntity, TOutput>(expression, columnProperties, typeMappingSource);
+    }
+
+    // TestEntity.Total is stored as a string, so the model type (int) differs from the provider type.
+    private sealed class ConvertedDbContext(DbContextOptions options) : DbContext(options)
+    {
+        public DbSet<TestEntity> TestEntities { get; set; } = null!;
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+            => modelBuilder.Entity<TestEntity>().Property(e => e.Total).HasConversion<string>();
+    }
+
+    // Creates the mapper through the EF Core type mappings, as the runner does.
+    private static Func<DbDataReader, TOutput> CreateMappedMapper<TOutput>(Expression<Func<TestEntity?, TestEntity?, TOutput>> expression)
+    {
+        var options = new DbContextOptionsBuilder<ConvertedDbContext>()
+            .UseSqlite("Data Source=:memory:")
+            .Options;
+        using var context = new ConvertedDbContext(options);
+
+        var entityType = context.Model.FindEntityType(typeof(TestEntity))!;
+        var properties = RelationalUpsertCommandRunner.ParseReturnExpression(expression, entityType).Select(c => c.Property).ToArray();
+
+        return ReaderMapperRunner.CreateMapper(expression, properties, context.GetService<IRelationalTypeMappingSource>());
+    }
+
+    private static DbDataReader CreateReader(string column, Type type, object? value)
+    {
+        var table = new DataTable();
+        table.Columns.Add(column, type);
+        table.Rows.Add(value ?? DBNull.Value);
+
+        var reader = table.CreateDataReader();
+        reader.Read();
+        return reader;
     }
 
     private sealed class FieldInitDto
@@ -344,6 +382,65 @@ public class ReturnWithProjectionTests
 
         var result = mapper(reader);
 
+        Assert.Equal("new name", result.Name);
+    }
+
+    [Fact]
+    public void CreateReaderMapper_ConversionOfTheExpression_IsAppliedToTheModelValue()
+    {
+        // The converter returns an int, which is converted to long as written in the expression. Unboxing the int as long would fail.
+        var mapper = CreateMappedMapper<long>((deleted, inserted) => (long)inserted.Total);
+
+        using var reader = CreateReader("Total", typeof(string), "44");
+
+        Assert.Equal(44L, mapper(reader));
+    }
+
+    [Fact]
+    public void CreateReaderMapper_CheckedConversionOfTheExpression_ThrowsOnOverflow()
+    {
+        var mapper = CreateMappedMapper<byte>((deleted, inserted) => checked((byte)inserted.Total));
+
+        using var overflowReader = CreateReader("Total", typeof(string), "300");
+        Assert.Throws<OverflowException>(() => mapper(overflowReader));
+
+        using var reader = CreateReader("Total", typeof(string), "200");
+        Assert.Equal((byte)200, mapper(reader));
+    }
+
+    [Fact]
+    public void CreateReaderMapper_NullableConversion_MapsNullToNull()
+    {
+        var mapper = CreateMappedMapper<int?>((deleted, inserted) => (int?)deleted.Total);
+
+        using var nullReader = CreateReader("Total", typeof(string), null);
+        Assert.Null(mapper(nullReader));
+
+        using var reader = CreateReader("Total", typeof(string), "7");
+        Assert.Equal(7, mapper(reader));
+    }
+
+    [Fact]
+    public void CreateReaderMapper_ReferenceTypeColumn_MapsNullToNull()
+    {
+        var mapper = CreateMappedMapper<string>((deleted, inserted) => inserted.Name);
+
+        using var nullReader = CreateReader("Name", typeof(string), null);
+        Assert.Null(mapper(nullReader));
+
+        using var reader = CreateReader("Name", typeof(string), "name");
+        Assert.Equal("name", mapper(reader));
+    }
+
+    [Fact]
+    public void CreateReaderMapper_MemberInitWithBaseOutputType_CreatesTheConcreteType()
+    {
+        // TOutput is object, the expression creates a FieldInitDto.
+        var mapper = ReaderMapperRunner.CreateMapper<object>((deleted, inserted) => new FieldInitDto { Name = inserted.Name });
+
+        using var reader = CreateReader("Name", typeof(string), "new name");
+
+        var result = Assert.IsType<FieldInitDto>(mapper(reader));
         Assert.Equal("new name", result.Name);
     }
 

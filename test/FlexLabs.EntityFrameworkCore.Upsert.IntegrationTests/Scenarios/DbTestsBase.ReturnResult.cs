@@ -192,7 +192,7 @@ public abstract partial class DbTestsBase
         dbValue.Visits.Should().Be(15, "the database should have the correct value");
     }
 
-    internal sealed record PageVisitResult(int PreviousVisits, int CurrentVisits)
+    internal sealed record PageVisitResult(int? PreviousVisits, int CurrentVisits)
     {
         public DateTime LastVisit { get; set; }
     }
