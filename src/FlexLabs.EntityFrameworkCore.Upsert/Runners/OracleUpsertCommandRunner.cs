@@ -31,11 +31,11 @@ public class OracleUpsertCommandRunner : RelationalUpsertCommandRunner
         ICollection<(string ColumnName, bool IsNullable)> joinColumns,
         ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
         KnownExpression? updateCondition,
-        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns = null)
+        bool returnResult = false)
     {
         ArgumentNullException.ThrowIfNull(entities);
 
-        if (returnColumns != null)
+        if (returnResult)
             throw new NotImplementedException("Oracle runner does not support returning the result of the upsert operation yet");
 
         var result = new StringBuilder();

@@ -207,7 +207,7 @@ public class ReturnWithProjectionTests
             ("Name", false, "Name"),
         };
 
-        Assert.Throws<NotImplementedException>(() => _mysqlRunner.GenerateCommand(
+        Assert.Throws<NotSupportedException>(() => _mysqlRunner.GenerateCommand(
             "`TestEntity`",
             MakeEntities(),
             MakeJoinColumns(),
@@ -237,7 +237,7 @@ public class ReturnWithProjectionTests
             ("Name", false, "Name"),
         };
 
-        Assert.Throws<NotImplementedException>(() => _oracleRunner.GenerateCommand(
+        Assert.Throws<NotSupportedException>(() => _oracleRunner.GenerateCommand(
             "\"TestEntity\"",
             MakeEntities(),
             MakeJoinColumns(),

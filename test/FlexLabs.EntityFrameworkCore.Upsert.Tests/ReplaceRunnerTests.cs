@@ -21,7 +21,7 @@ public class ReplaceRunnerTests
             ICollection<(string ColumnName, bool IsNullable)> joinColumns,
             ICollection<(string ColumnName, IKnownValue Value)> updateExpressions,
             KnownExpression updateCondition,
-            ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns = null)
+            bool returnResult = false)
         {
             GenerateCalled++;
             return "sql";

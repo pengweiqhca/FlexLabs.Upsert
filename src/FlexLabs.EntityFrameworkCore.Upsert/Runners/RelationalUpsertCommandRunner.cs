@@ -1,11 +1,13 @@
 using System.Collections.Concurrent;
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
 using FlexLabs.EntityFrameworkCore.Upsert.Internal;
 using FlexLabs.EntityFrameworkCore.Upsert.Internal.Expressions;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -27,19 +29,44 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
     /// <param name="joinColumns">The columns used to match existing items in the database</param>
     /// <param name="updateExpressions">The expressions that represent update commands for matched entities</param>
     /// <param name="updateCondition">The expression that tests whether existing entities should be updated</param>
+    /// <param name="returnResult">If true, the generated command should return upserted entities</param>
+    /// <returns>A fully formed database query</returns>
+    public abstract string GenerateCommand(string tableName, ICollection<ICollection<(string ColumnName, ConstantValue Value, string? DefaultSql, bool AllowInserts)>> entities,
+        ICollection<(string ColumnName, bool IsNullable)> joinColumns, ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
+        KnownExpression? updateCondition, bool returnResult = false);
+
+    /// <summary>
+    /// Generate a full command for the upsert operation that can return a projection of the deleted and inserted values.
+    /// </summary>
+    /// <remarks>
+    /// The default implementation bridges to the overload with the <c>returnResult</c> flag, so that runners that only implement that overload
+    /// keep working. Runners that support projections (SQL Server) override it.
+    /// </remarks>
+    /// <param name="tableName">The name of the database table</param>
+    /// <param name="entities">A collection of entity data (column names and values) to be upserted</param>
+    /// <param name="joinColumns">The columns used to match existing items in the database</param>
+    /// <param name="updateExpressions">The expressions that represent update commands for matched entities</param>
+    /// <param name="updateCondition">The expression that tests whether existing entities should be updated</param>
     /// <param name="returnColumns">
     /// Controls what the generated command returns:
     /// <list type="bullet">
     /// <item><description><see langword="null"/> – do not return any rows.</description></item>
     /// <item><description>empty collection – return all columns via <c>inserted.*</c> / <c>RETURNING *</c>.</description></item>
-    /// <item><description>non-empty collection – return the specified columns from the <c>deleted</c>/<c>inserted</c> pseudo-tables. Providers that do not support this should throw <see cref="NotSupportedException"/>.</description></item>
+    /// <item><description>non-empty collection – return the specified columns from the <c>deleted</c>/<c>inserted</c> pseudo-tables. Providers that do not support this throw <see cref="NotSupportedException"/>.</description></item>
     /// </list>
     /// </param>
     /// <returns>A fully formed database query</returns>
-    public abstract string GenerateCommand(string tableName, ICollection<ICollection<(string ColumnName, ConstantValue Value, string? DefaultSql, bool AllowInserts)>> entities,
+    /// <exception cref="NotSupportedException">The runner cannot return a projection of the deleted and inserted values</exception>
+    public virtual string GenerateCommand(string tableName, ICollection<ICollection<(string ColumnName, ConstantValue Value, string? DefaultSql, bool AllowInserts)>> entities,
         ICollection<(string ColumnName, bool IsNullable)> joinColumns, ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
         KnownExpression? updateCondition,
-        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns = null);
+        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns)
+        => returnColumns switch
+        {
+            null => GenerateCommand(tableName, entities, joinColumns, updateExpressions, updateCondition, returnResult: false),
+            { Count: 0 } => GenerateCommand(tableName, entities, joinColumns, updateExpressions, updateCondition, returnResult: true),
+            _ => throw new NotSupportedException(Resources.ReturnWithDeletedNotSupported),
+        };
     /// <summary>
     /// Escape the name of the table/column/schema in a given database language
     /// </summary>
@@ -427,31 +454,24 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
         var commands = PrepareCommand(entityType, entities, commandArgs, returnColumns: sqlReturnColumns);
 
         var result = new List<TOutput>();
-        var connection = dbContext.Database.GetDbConnection();
-        var wasOpen = connection.State == System.Data.ConnectionState.Open;
-        if (!wasOpen)
-            connection.Open();
-        try
+        var rawSqlCommandBuilder = dbContext.GetService<IRawSqlCommandBuilder>();
+        var model = dbContext.GetService<IDesignTimeModel>().Model;
+        var dependencies = GetRelationalDependencies(dbContext);
+
+        foreach (var (sqlCommand, arguments) in commands)
         {
-            foreach (var (sqlCommand, arguments) in commands)
-            {
-                using var dbCommand = connection.CreateCommand();
-                dbCommand.CommandText = sqlCommand;
-                dbCommand.Transaction = dbContext.Database.CurrentTransaction?.GetDbTransaction();
-                if (dbContext.Database.GetCommandTimeout() is { } commandTimeout)
-                    dbCommand.CommandTimeout = commandTimeout;
-                foreach (var arg in arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)))
-                    dbCommand.Parameters.Add(arg);
-                using var reader = dbCommand.ExecuteReader();
-                while (reader.Read())
-                    result.Add(mapper(reader));
-            }
+            // The command only creates the parameters. EF Core executes the statement, so the interceptors of the connection and of the command,
+            // the logging, the current transaction and the command timeout of the context apply.
+            using var dbCommand = dbContext.Database.GetDbConnection().CreateCommand();
+            var dbArguments = arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)).ToArray();
+            var command = rawSqlCommandBuilder.Build(sqlCommand, dbArguments, model);
+            var parameterObject = new RelationalCommandParameterObject(dependencies.RelationalConnection, command.ParameterValues, null, dbContext, dependencies.CommandLogger, CommandSource.ExecuteSqlRaw);
+
+            using var reader = command.RelationalCommand.ExecuteReader(parameterObject);
+            while (reader.DbDataReader.Read())
+                result.Add(mapper(reader.DbDataReader));
         }
-        finally
-        {
-            if (!wasOpen)
-                connection.Close();
-        }
+
         return result;
     }
 
@@ -477,32 +497,27 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
         var commands = PrepareCommand(entityType, entities, commandArgs, returnColumns: sqlReturnColumns);
 
         var result = new List<TOutput>();
-        var connection = dbContext.Database.GetDbConnection();
-        var wasOpen = connection.State == System.Data.ConnectionState.Open;
-        if (!wasOpen)
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var rawSqlCommandBuilder = dbContext.GetService<IRawSqlCommandBuilder>();
+        var model = dbContext.GetService<IDesignTimeModel>().Model;
+        var dependencies = GetRelationalDependencies(dbContext);
+
+        foreach (var (sqlCommand, arguments) in commands)
         {
-            foreach (var (sqlCommand, arguments) in commands)
+            // The command only creates the parameters. EF Core executes the statement, so the interceptors of the connection and of the command,
+            // the logging, the current transaction and the command timeout of the context apply.
+            using var dbCommand = dbContext.Database.GetDbConnection().CreateCommand();
+            var dbArguments = arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)).ToArray();
+            var command = rawSqlCommandBuilder.Build(sqlCommand, dbArguments, model);
+            var parameterObject = new RelationalCommandParameterObject(dependencies.RelationalConnection, command.ParameterValues, null, dbContext, dependencies.CommandLogger, CommandSource.ExecuteSqlRaw);
+
+            var reader = await command.RelationalCommand.ExecuteReaderAsync(parameterObject, cancellationToken).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
             {
-                using var dbCommand = connection.CreateCommand();
-                dbCommand.CommandText = sqlCommand;
-                dbCommand.Transaction = dbContext.Database.CurrentTransaction?.GetDbTransaction();
-                if (dbContext.Database.GetCommandTimeout() is { } commandTimeout)
-                    dbCommand.CommandTimeout = commandTimeout;
-                foreach (var arg in arguments.Select(a => PrepareDbCommandArgument(dbCommand, relationalTypeMappingSource, a)))
-                    dbCommand.Parameters.Add(arg);
-                var reader = await dbCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                await using(reader.ConfigureAwait(false))
-                    while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                        result.Add(mapper(reader));
+                while (await reader.DbDataReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    result.Add(mapper(reader.DbDataReader));
             }
         }
-        finally
-        {
-            if (!wasOpen)
-                await connection.CloseAsync().ConfigureAwait(false);
-        }
+
         return result;
     }
 
@@ -789,23 +804,22 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             var modelType = columnProperties![i].ClrType;
             var modelUnderlyingType = Nullable.GetUnderlyingType(modelType) ?? modelType;
 
-            // The provider type is what the DB actually returns.
-            var providerClrType = converter?.ProviderClrType ?? mapping.ClrType;
-            providerClrType = Nullable.GetUnderlyingType(providerClrType) ?? providerClrType;
-
-            // reader.GetFieldValue<providerClrType>(ordinal)
-            var getFieldValueMethod = typeof(DbDataReader)
-                .GetMethod(nameof(DbDataReader.GetFieldValue))!
-                .MakeGenericMethod(providerClrType);
-            Expression readExpr = Expression.Call(readerParam, getFieldValueMethod, Expression.Constant(i));
+            // The reader method that EF Core uses for the mapping (e.g. GetFloat for a double property of a real column),
+            // which can be declared on the reader of the provider, and the customization of the mapping.
+            var readMethod = mapping.GetDataReaderMethod();
+            Expression readerInstance = readMethod.DeclaringType!.IsAssignableFrom(typeof(DbDataReader))
+                                            ? readerParam
+                                            : Expression.Convert(readerParam, readMethod.DeclaringType);
+            var readExpr = mapping.CustomizeDataReaderExpression(Expression.Call(readerInstance, readMethod, Expression.Constant(i)));
 
             if (converter != null)
             {
                 // The converter returns the boxed model type, which is unboxed as is. A conversion of the
                 // return expression (e.g. int to long) is applied afterwards, because unboxing int as long fails.
+                // The type of the property is used, not its underlying type, because the converter can return null for a value type that is nullable.
                 readExpr = Expression.Convert(
                     Expression.Invoke(Expression.Constant(converter.ConvertFromProvider), Expression.Convert(readExpr, typeof(object))),
-                    modelUnderlyingType);
+                    modelType);
             }
             else if (readExpr.Type != modelUnderlyingType)
             {
@@ -826,6 +840,10 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
                     Expression.Constant(i));
 
                 readExpr = Expression.Condition(isDbNullCall, Expression.Default(columnType), Expression.Convert(readExpr, columnType));
+            }
+            else if (readExpr.Type != columnType)
+            {
+                readExpr = Expression.Convert(readExpr, columnType);
             }
 
             // Apply the conversions from the inside out: (long)(int?)x, checked((byte)(int)x), ...
@@ -903,6 +921,10 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
             }
         }
     }
+
+    [SuppressMessage("Usage", "EF1001", Justification = "The command executes through the relational services of the context, like ExecuteSqlRaw does.")]
+    private static IRelationalDatabaseFacadeDependencies GetRelationalDependencies(DbContext dbContext)
+        => (IRelationalDatabaseFacadeDependencies)((IDatabaseFacadeDependenciesAccessor)dbContext.Database).Dependencies;
 
     // The conversions around a column expression, from the outermost to the innermost, and the expression below them.
     private static (List<UnaryExpression> Conversions, Expression Inner) SplitConversions(Expression expression)

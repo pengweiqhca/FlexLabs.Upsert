@@ -29,7 +29,17 @@ public class SqlServerUpsertCommandRunner : RelationalUpsertCommandRunner
         ICollection<(string ColumnName, bool IsNullable)> joinColumns,
         ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
         KnownExpression? updateCondition,
-        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns = null)
+        bool returnResult = false)
+        => GenerateCommand(tableName, entities, joinColumns, updateExpressions, updateCondition, returnResult ? new (string Alias, bool IsDeletedParam, string ColumnName)[0] : null);
+
+    /// <inheritdoc/>
+    public override string GenerateCommand(
+        string tableName,
+        ICollection<ICollection<(string ColumnName, ConstantValue Value, string? DefaultSql, bool AllowInserts)>> entities,
+        ICollection<(string ColumnName, bool IsNullable)> joinColumns,
+        ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
+        KnownExpression? updateCondition,
+        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns)
     {
         var result = new StringBuilder();
         result.Append(CultureInfo.InvariantCulture, $"MERGE INTO {tableName} WITH (HOLDLOCK) AS [T] USING ( VALUES (");

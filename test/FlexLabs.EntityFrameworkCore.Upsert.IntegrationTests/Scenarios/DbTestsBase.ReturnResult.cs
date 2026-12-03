@@ -1,4 +1,6 @@
+using System.Data.Common;
 using FlexLabs.EntityFrameworkCore.Upsert.IntegrationTests.Base;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace FlexLabs.EntityFrameworkCore.Upsert.Tests.EF;
 
@@ -197,6 +199,72 @@ public abstract partial class DbTestsBase
         public DateTime LastVisit { get; set; }
     }
 
+    [Fact]
+    public async Task Upsert_WithUpdate_RunAndReturnAsync_Expression_RunsThroughTheInterceptorsOfTheContext()
+    {
+        Require(Capability.ReturningProjection);
+
+        using (Arrange())
+        {
+        }
+
+        var connectionInterceptor = new CountingConnectionInterceptor();
+        var commandInterceptor = new CountingCommandInterceptor();
+        var options = new DbContextOptionsBuilder<TestDbContext>(_fixture.DataContextOptions)
+            .AddInterceptors(connectionInterceptor, commandInterceptor)
+            .Options;
+        await using var dbContext = new TestDbContext(options);
+
+        var visit = new PageVisit
+        {
+            UserID = 98,
+            Date = _today,
+            Visits = 1,
+            FirstVisit = _now,
+            LastVisit = _now,
+        };
+
+        var result = await dbContext.PageVisits.Upsert(visit)
+            .On(v => new { v.UserID, v.Date })
+            .RunAndReturnAsync((deleted, inserted) => new PageVisitResult(deleted.Visits, inserted.Visits),
+                TestContext.Current.CancellationToken);
+
+        // The connection is opened and the command is executed by EF Core, so the interceptors see them.
+        result.Should().ContainSingle().Which.CurrentVisits.Should().Be(1);
+        commandInterceptor.Commands.Should().ContainSingle(command => command.Contains("MERGE", StringComparison.Ordinal));
+        connectionInterceptor.Opened.Should().BeGreaterThan(0);
+    }
+
+    private sealed class CountingConnectionInterceptor : DbConnectionInterceptor
+    {
+        public int Opened { get; private set; }
+
+        public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+            => Opened++;
+
+        public override Task ConnectionOpenedAsync(DbConnection connection, ConnectionEndEventData eventData, CancellationToken cancellationToken = default)
+        {
+            Opened++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class CountingCommandInterceptor : DbCommandInterceptor
+    {
+        public List<string> Commands { get; } = [];
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+        {
+            Commands.Add(command.CommandText);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Commands.Add(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+    }
     [Fact]
     public void Upsert_WithUpdate_RunAndReturn_Expression_ReturnsUpdatedValuesNotTrackedValues()
     {

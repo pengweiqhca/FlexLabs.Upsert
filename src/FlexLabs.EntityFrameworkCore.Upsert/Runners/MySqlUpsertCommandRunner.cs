@@ -36,9 +36,9 @@ public class MySqlUpsertCommandRunner : RelationalUpsertCommandRunner
         ICollection<(string ColumnName, bool IsNullable)> joinColumns,
         ICollection<(string ColumnName, IKnownValue Value)>? updateExpressions,
         KnownExpression? updateCondition,
-        ICollection<(string Alias, bool IsDeletedParam, string ColumnName)>? returnColumns = null)
+        bool returnResult = false)
     {
-        if (returnColumns != null)
+        if (returnResult)
             throw new NotImplementedException("MySql runner does not support returning the result of the upsert operation yet");
 
         var result = new StringBuilder("INSERT ");
