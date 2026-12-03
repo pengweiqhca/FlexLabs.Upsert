@@ -106,7 +106,7 @@ public abstract class RelationalUpsertCommandRunner : UpsertCommandRunnerBase
     /// <summary>
     /// Checks if a column should be mapped or ignored based on provider-specific rules.
     /// </summary>
-    protected virtual bool ShouldMapColumn(IProperty property) => true;
+    protected virtual bool ShouldMapColumn(IProperty column) => true;
 
     /// <summary>
     /// Gets whether this runner supports returning custom projections with access to deleted (before-update) values.
